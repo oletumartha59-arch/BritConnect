@@ -1,5 +1,5 @@
 import React from 'react';
-import { UploadCloud, Sparkles, Database } from 'lucide-react';
+import { UploadCloud, Sparkles, Database, FolderOpen } from 'lucide-react';
 import { useAppStore } from '../../store';
 
 interface EmptyStateProps {
@@ -13,7 +13,8 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   description = 'Upload your BritConnect subscriber records (CSV, XLSX, JSON) or load seeded demo data to evaluate churn risks and retention playbooks.',
   onUploadClick,
 }) => {
-  const { loadDemoData, setActiveTab, isLoading } = useAppStore();
+  const { loadDemoData, setActiveTab, isLoading, siteDatasets, loadSiteDataset } = useAppStore();
+  const latestSaved = siteDatasets[0];
 
   return (
     <div className="flex min-h-[420px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-border bg-surface p-8 text-center">
@@ -41,6 +42,17 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
           <span>Upload Customer Dataset</span>
         </button>
 
+        {latestSaved && (
+          <button
+            onClick={() => void loadSiteDataset(latestSaved.id)}
+            disabled={isLoading}
+            className="flex items-center gap-2 rounded-lg border border-navy-700/40 bg-navy-900/5 px-4 py-2.5 text-xs font-semibold text-navy-900 dark:text-navy-200 hover:bg-navy-900/10 transition-colors disabled:opacity-50"
+          >
+            <FolderOpen className="h-4 w-4 text-navy-600 dark:text-navy-300" />
+            <span>Load Saved: {latestSaved.name}</span>
+          </button>
+        )}
+
         <button
           onClick={() => loadDemoData(5000, false)}
           disabled={isLoading}
@@ -54,10 +66,11 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       <div className="mt-8 flex items-center gap-4 text-[11px] text-text-2">
         <span>✓ 38-column automatic mapping</span>
         <span>·</span>
-        <span>✓ In-browser ML processing</span>
+        <span>✓ Saved directly to the site</span>
         <span>·</span>
-        <span>✓ 100% data privacy</span>
+        <span>✓ In-browser ML processing</span>
       </div>
     </div>
   );
 };
+

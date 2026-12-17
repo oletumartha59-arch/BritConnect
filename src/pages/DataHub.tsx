@@ -1,23 +1,24 @@
 import React, { useState, useRef } from 'react';
 import { useAppStore } from '../store';
 import { parseUploadedFile, matchColumnsToSchema, SCHEMA_DEFINITIONS, ColumnMappingConfidence } from '../lib/parsing';
-import { cleanCustomerDataset } from '../lib/cleaning';
 import { exportExcelWorkbook, exportScoredCustomersCSV } from '../lib/reports';
 import { getStorageUsage } from '../lib/storage/db';
+import { formatUKDate } from '../lib/metrics';
 import {
   UploadCloud,
   FileSpreadsheet,
   CheckCircle,
   AlertTriangle,
-  RotateCcw,
   Sparkles,
   Download,
   Database,
-  Layers,
   ArrowRight,
   ShieldAlert,
+  Save,
+  Trash2,
+  FolderOpen,
+  RefreshCw,
 } from 'lucide-react';
-import { saveAs } from 'file-saver';
 
 export const DataHub: React.FC = () => {
   const {
@@ -28,6 +29,14 @@ export const DataHub: React.FC = () => {
     loadDemoData,
     isLoading,
     championModel,
+    siteDatasets,
+    isSavingToSite,
+    lastSiteSyncAt,
+    siteSyncError,
+    saveCurrentDatasetToSite,
+    loadSiteDataset,
+    deleteSiteDatasetById,
+    refreshSiteDatasets,
   } = useAppStore();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -44,12 +53,26 @@ export const DataHub: React.FC = () => {
 
   const [activeSubTab, setActiveSubTab] = useState<'upload' | 'quality' | 'columns' | 'versions'>('upload');
   const [upsertDialogOpen, setUpsertDialogOpen] = useState(false);
+  const [saveToSiteOnUpload, setSaveToSiteOnUpload] = useState(true);
   const [userMapping, setUserMapping] = useState<Record<string, string>>({});
   const [storageStats, setStorageStats] = useState<{ usedBytes: number; quotaBytes: number; percent: number } | null>(null);
+  const [saveSuccessMessage, setSaveSuccessMessage] = useState<string | null>(null);
 
   React.useEffect(() => {
     getStorageUsage().then(setStorageStats);
   }, [cleanedRows]);
+
+  const isCurrentSavedOnSite = Boolean(
+    currentDataset && siteDatasets.some((d) => d.id === currentDataset.id)
+  );
+
+  const handleSaveToSiteClick = async () => {
+    const ok = await saveCurrentDatasetToSite();
+    if (ok) {
+      setSaveSuccessMessage('Dataset saved persistently to the site.');
+      setTimeout(() => setSaveSuccessMessage(null), 4000);
+    }
+  };
 
   const handleFileProcess = async (file: File) => {
     try {
@@ -94,10 +117,14 @@ export const DataHub: React.FC = () => {
 
   const handleConfirmMapping = async (mode: 'replace' | 'upsert' = 'replace') => {
     if (!parsedData) return;
-    await ingestData(parsedData.fileName, parsedData.rawRows, userMapping, mode);
+    await ingestData(parsedData.fileName, parsedData.rawRows, userMapping, mode, saveToSiteOnUpload);
     setUpsertDialogOpen(false);
     setParsedData(null);
     setActiveSubTab('quality');
+    if (saveToSiteOnUpload) {
+      setSaveSuccessMessage('Uploaded dataset cleaned and saved to the site.');
+      setTimeout(() => setSaveSuccessMessage(null), 4000);
+    }
   };
 
   return (
@@ -109,13 +136,27 @@ export const DataHub: React.FC = () => {
             Data Hub & Cleaning Engine
           </h1>
           <p className="text-xs text-text-2 mt-1">
-            Multi-format file ingestion, automated schema mapping, data quality scorecard, and version control.
+            Multi-format file ingestion, automated schema mapping, data quality scorecard, and persistent site storage.
           </p>
         </div>
 
-        {/* Action downloads */}
+        {/* Action downloads & Save to Site */}
         {cleanedRows.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleSaveToSiteClick}
+              disabled={isSavingToSite}
+              className="flex items-center gap-1.5 rounded-lg border border-gold-500/70 bg-gold-500/15 px-3 py-1.5 text-xs font-semibold text-gold-700 dark:text-gold-500 hover:bg-gold-500/25 disabled:opacity-60 transition-colors"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>
+                {isSavingToSite
+                  ? 'Saving to Site...'
+                  : isCurrentSavedOnSite
+                  ? 'Update Saved Site Copy'
+                  : 'Save Dataset to Site'}
+              </span>
+            </button>
             <button
               onClick={() => exportScoredCustomersCSV(cleanedRows)}
               className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-navy-200/20"
@@ -134,8 +175,33 @@ export const DataHub: React.FC = () => {
         )}
       </div>
 
+      {/* Site Persistence Feedback */}
+      {(saveSuccessMessage || siteSyncError) && (
+        <div
+          className={`flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
+            siteSyncError
+              ? 'border-red-700/40 bg-red-700/10 text-red-700 dark:text-red-400'
+              : 'border-gold-500/40 bg-gold-500/10 text-navy-900 dark:text-navy-100'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {siteSyncError ? (
+              <AlertTriangle className="h-4 w-4 text-red-700" />
+            ) : (
+              <CheckCircle className="h-4 w-4 text-gold-600 dark:text-gold-500" />
+            )}
+            <span>{siteSyncError || saveSuccessMessage}</span>
+          </div>
+          {lastSiteSyncAt && !siteSyncError && (
+            <span className="text-[11px] text-text-2 font-mono">
+              Synced {formatUKDate(lastSiteSyncAt)}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Sub-tab navigation */}
-      <div className="flex border-b border-border text-xs font-medium">
+      <div className="flex flex-wrap border-b border-border text-xs font-medium">
         <button
           onClick={() => setActiveSubTab('upload')}
           className={`border-b-2 px-4 py-2.5 transition-colors ${
@@ -161,12 +227,15 @@ export const DataHub: React.FC = () => {
           Column Profiles & Audit Log
         </button>
         <button
-          onClick={() => setActiveSubTab('versions')}
+          onClick={() => {
+            setActiveSubTab('versions');
+            void refreshSiteDatasets();
+          }}
           className={`border-b-2 px-4 py-2.5 transition-colors ${
             activeSubTab === 'versions' ? 'border-gold-500 font-semibold text-gold-700 dark:text-gold-500' : 'border-transparent text-text-2 hover:text-text-1'
           }`}
         >
-          IndexedDB Storage & Versions
+          Saved Site Datasets ({siteDatasets.length}) & Storage
         </button>
       </div>
 
@@ -237,22 +306,33 @@ export const DataHub: React.FC = () => {
           {/* Column Mapping Screen when parsed */}
           {parsedData && (
             <div className="rounded-xl border border-border bg-surface p-5 shadow-sm space-y-4">
-              <div className="flex items-center justify-between border-b border-border pb-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border pb-3">
                 <div>
                   <h3 className="font-serif-heading text-sm font-bold text-text-1">
                     Verify Column Mapping: {parsedData.fileName}
                   </h3>
                   <p className="text-xs text-text-2">
-                    Review and confirm how uploaded columns align with the BritConnect 38-column schema.
+                    Review and confirm how uploaded columns align with the BritConnect 38-column schema ({parsedData.rawRows.length.toLocaleString()} rows).
                   </p>
                 </div>
-                <button
-                  onClick={() => handleConfirmMapping('replace')}
-                  className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-4 py-2 text-xs font-semibold text-white hover:bg-navy-700"
-                >
-                  <span>Confirm & Clean Dataset</span>
-                  <ArrowRight className="h-4 w-4" />
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-1.5 text-xs text-text-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={saveToSiteOnUpload}
+                      onChange={(e) => setSaveToSiteOnUpload(e.target.checked)}
+                      className="accent-navy-900"
+                    />
+                    <span>Save dataset to site</span>
+                  </label>
+                  <button
+                    onClick={() => handleConfirmMapping('replace')}
+                    className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-4 py-2 text-xs font-semibold text-white hover:bg-navy-700"
+                  >
+                    <span>Confirm, Clean & Save</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
 
               <div className="max-h-96 overflow-y-auto">
@@ -496,20 +576,141 @@ export const DataHub: React.FC = () => {
         </div>
       )}
 
-      {/* SUB-TAB 4: INDEXEDDB STORAGE & VERSIONS */}
+      {/* SUB-TAB 4: SAVED SITE DATASETS & STORAGE */}
       {activeSubTab === 'versions' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
+          {/* Site Saved Datasets Repository */}
+          <div className="rounded-xl border border-border bg-surface p-5 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-serif-heading text-sm font-bold text-text-1">
+                  Saved Datasets on Site
+                </h3>
+                <p className="text-xs text-text-2 mt-0.5">
+                  Datasets saved to the site persist across browser refreshes, new tabs, and sessions along with cleaned rows and trained churn models.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void refreshSiteDatasets()}
+                  className="flex items-center gap-1.5 rounded-lg border border-border bg-ivory-50 dark:bg-navy-900/60 px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-navy-200/20"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Refresh</span>
+                </button>
+                {cleanedRows.length > 0 && (
+                  <button
+                    onClick={handleSaveToSiteClick}
+                    disabled={isSavingToSite}
+                    className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-700 disabled:opacity-60"
+                  >
+                    <Save className="h-3.5 w-3.5 text-gold-500" />
+                    <span>{isSavingToSite ? 'Saving...' : 'Save Current Dataset to Site'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {siteDatasets.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border p-8 text-center text-xs text-text-2">
+                No datasets have been saved to the site yet. Upload a CSV/Excel/JSON file or click &ldquo;Save Current Dataset to Site&rdquo; above.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-navy-900 text-white">
+                    <tr>
+                      <th className="p-2.5">Dataset Name</th>
+                      <th className="p-2.5">Type</th>
+                      <th className="p-2.5">Version</th>
+                      <th className="p-2.5">Rows</th>
+                      <th className="p-2.5">Model Status</th>
+                      <th className="p-2.5">Size</th>
+                      <th className="p-2.5">Saved to Site</th>
+                      <th className="p-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {siteDatasets.map((ds) => {
+                      const isActive = currentDataset?.id === ds.id;
+                      return (
+                        <tr key={ds.id} className="hover:bg-navy-200/10">
+                          <td className="p-2.5 font-medium text-text-1">
+                            <div className="flex items-center gap-2">
+                              <Database className="h-3.5 w-3.5 text-navy-600 dark:text-navy-300 shrink-0" />
+                              <span>{ds.name}</span>
+                              {isActive && (
+                                <span className="rounded bg-gold-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-gold-700 dark:text-gold-500">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="p-2.5 text-text-2">
+                            {ds.isDemo ? 'Demo Cohort' : 'Uploaded File'}
+                          </td>
+                          <td className="p-2.5 font-mono text-text-2">{ds.version}</td>
+                          <td className="p-2.5 tabular-nums text-text-1">
+                            {ds.rowCount.toLocaleString()}
+                          </td>
+                          <td className="p-2.5 text-text-2">
+                            {ds.hasTrainedModels ? (
+                              <span className="text-navy-900 dark:text-navy-200 font-medium">
+                                {ds.championModelName || 'Trained'}
+                              </span>
+                            ) : (
+                              <span>Cleaned Only</span>
+                            )}
+                          </td>
+                          <td className="p-2.5 font-mono text-text-2 tabular-nums">
+                            {(ds.sizeBytes / 1024).toFixed(0)} KB
+                          </td>
+                          <td className="p-2.5 text-text-2">
+                            {formatUKDate(ds.savedToSiteAt)}
+                          </td>
+                          <td className="p-2.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {!isActive && (
+                                <button
+                                  onClick={() => void loadSiteDataset(ds.id)}
+                                  className="inline-flex items-center gap-1 rounded border border-navy-700/40 bg-navy-900/5 px-2.5 py-1 text-[11px] font-semibold text-navy-900 dark:text-navy-200 hover:bg-navy-900 hover:text-white transition-colors"
+                                >
+                                  <FolderOpen className="h-3 w-3" />
+                                  <span>Load</span>
+                                </button>
+                              )}
+                              <button
+                                onClick={() => void deleteSiteDatasetById(ds.id)}
+                                className="inline-flex items-center gap-1 rounded border border-red-700/30 bg-red-700/5 px-2 py-1 text-[11px] font-medium text-red-700 dark:text-red-400 hover:bg-red-700 hover:text-white transition-colors"
+                                title="Delete saved dataset from site"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Client-Side Browser Cache Meter */}
           <div className="rounded-xl border border-border bg-surface p-5 shadow-sm">
             <h3 className="font-serif-heading text-sm font-bold text-text-1 mb-1">
-              Client-Side IndexedDB Storage Meter
+              Local Browser Cache (IndexedDB)
             </h3>
             <p className="text-xs text-text-2 mb-4">
-              All datasets, trained model weights, customer scores, and campaign outcomes are persisted locally in IndexedDB.
+              Datasets and scores are also cached locally in IndexedDB for responsive filtering, ML training, and offline access.
             </p>
 
             <div className="max-w-md space-y-2">
               <div className="flex items-center justify-between text-xs text-text-1">
-                <span>Storage Space Utilised</span>
+                <span>Browser Cache Space Utilised</span>
                 <span className="tabular-nums font-mono">
                   {((storageStats?.usedBytes || 0) / (1024 * 1024)).toFixed(2)} MB of{' '}
                   {((storageStats?.quotaBytes || 1) / (1024 * 1024)).toFixed(0)} MB quota

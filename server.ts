@@ -1,10 +1,17 @@
 import express, { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import path from 'path';
+import fs from 'fs/promises';
+import { existsSync, mkdirSync } from 'fs';
+import zlib from 'zlib';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 
 dotenv.config();
+
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,7 +19,66 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '100mb' }));
+
+// Persistent Site Dataset Repository (disk-backed compressed JSON)
+const DATASETS_DIR = path.resolve(__dirname, 'data', 'datasets');
+const INDEX_FILE = path.join(DATASETS_DIR, '_index.json');
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{3,80}$/;
+
+interface SiteDatasetSummary {
+  id: string;
+  name: string;
+  version: string;
+  uploadedAt: string;
+  savedToSiteAt: string;
+  rowCount: number;
+  fileType: string;
+  isDemo: boolean;
+  description?: string;
+  hasTrainedModels: boolean;
+  championModelName?: string;
+  sizeBytes: number;
+}
+
+interface SiteDatasetIndex {
+  activeDatasetId: string | null;
+  datasets: SiteDatasetSummary[];
+}
+
+function ensureDatasetsDir() {
+  if (!existsSync(DATASETS_DIR)) {
+    mkdirSync(DATASETS_DIR, { recursive: true });
+  }
+}
+
+function resolveDatasetFilePath(id: string): string | null {
+  if (!SAFE_ID_REGEX.test(id)) return null;
+  const resolved = path.resolve(DATASETS_DIR, `${id}.json.gz`);
+  if (!resolved.startsWith(DATASETS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+async function readDatasetIndex(): Promise<SiteDatasetIndex> {
+  ensureDatasetsDir();
+  try {
+    const raw = await fs.readFile(INDEX_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as SiteDatasetIndex;
+    return {
+      activeDatasetId: parsed.activeDatasetId ?? null,
+      datasets: Array.isArray(parsed.datasets) ? parsed.datasets : [],
+    };
+  } catch {
+    return { activeDatasetId: null, datasets: [] };
+  }
+}
+
+async function writeDatasetIndex(index: SiteDatasetIndex): Promise<void> {
+  ensureDatasetsDir();
+  const tmpFile = `${INDEX_FILE}.tmp_${Date.now()}`;
+  await fs.writeFile(tmpFile, JSON.stringify(index, null, 2), 'utf-8');
+  await fs.rename(tmpFile, INDEX_FILE);
+}
 
 // Initialize GoogleGenAI server-side with telemetry header
 const getGeminiClient = () => {
@@ -292,6 +358,205 @@ Do NOT invent or alter the numerical metrics. Return clean JSON.`;
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error('Error in /api/gemini/personas:', errorMsg);
     return res.status(500).json({ error: errorMsg, fallback: true });
+  }
+});
+
+// ============================================================================
+// Site Dataset Persistence Endpoints (saves uploaded datasets & workspaces)
+// ============================================================================
+
+app.get('/api/datasets', async (_req: Request, res: Response) => {
+  try {
+    const index = await readDatasetIndex();
+    return res.json(index);
+  } catch (err: unknown) {
+    console.error('Error listing site datasets:', err);
+    return res.status(500).json({ error: 'Failed to list saved site datasets' });
+  }
+});
+
+app.get('/api/datasets/active', async (_req: Request, res: Response) => {
+  try {
+    const index = await readDatasetIndex();
+    if (!index.activeDatasetId) {
+      return res.json({ activeDatasetId: null, bundle: null });
+    }
+    const filePath = resolveDatasetFilePath(index.activeDatasetId);
+    if (!filePath || !existsSync(filePath)) {
+      return res.json({ activeDatasetId: null, bundle: null });
+    }
+    const compressed = await fs.readFile(filePath);
+    const jsonBuf = await gunzipAsync(compressed);
+    const bundle = JSON.parse(jsonBuf.toString('utf-8'));
+    return res.json({ activeDatasetId: index.activeDatasetId, bundle });
+  } catch (err: unknown) {
+    console.error('Error reading active site dataset:', err);
+    return res.status(500).json({ error: 'Failed to load active site dataset' });
+  }
+});
+
+app.post('/api/datasets/deactivate', async (_req: Request, res: Response) => {
+  try {
+    const index = await readDatasetIndex();
+    index.activeDatasetId = null;
+    await writeDatasetIndex(index);
+    return res.json({ ok: true });
+  } catch (err: unknown) {
+    console.error('Error deactivating active dataset:', err);
+    return res.status(500).json({ error: 'Failed to deactivate active dataset' });
+  }
+});
+
+app.get('/api/datasets/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const filePath = resolveDatasetFilePath(id);
+    if (!filePath) {
+      return res.status(400).json({ error: 'Invalid dataset ID' });
+    }
+    if (!existsSync(filePath)) {
+      return res.status(404).json({ error: 'Dataset not found on site' });
+    }
+    const compressed = await fs.readFile(filePath);
+    const jsonBuf = await gunzipAsync(compressed);
+    const bundle = JSON.parse(jsonBuf.toString('utf-8'));
+    return res.json({ bundle });
+  } catch (err: unknown) {
+    console.error('Error reading site dataset:', err);
+    return res.status(500).json({ error: 'Failed to load site dataset' });
+  }
+});
+
+app.post('/api/datasets', async (req: Request, res: Response) => {
+  try {
+    const { meta, cleanedRows, cleaningReport, models, clusters, campaigns, audiences, setAsActive = true } = req.body || {};
+
+    if (!meta || typeof meta.id !== 'string' || typeof meta.name !== 'string' || !Array.isArray(cleanedRows)) {
+      return res.status(400).json({ error: 'Invalid dataset payload. Required: meta.id, meta.name, and cleanedRows array.' });
+    }
+
+    const sanitizedId = meta.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    const filePath = resolveDatasetFilePath(sanitizedId);
+    if (!filePath) {
+      return res.status(400).json({ error: 'Invalid dataset ID format' });
+    }
+
+    const savedToSiteAt = new Date().toISOString();
+    const safeMeta = {
+      ...meta,
+      id: sanitizedId,
+      rowCount: cleanedRows.length,
+    };
+
+    const bundle = {
+      meta: safeMeta,
+      cleanedRows,
+      cleaningReport: cleaningReport ?? null,
+      models: Array.isArray(models) ? models : [],
+      clusters: Array.isArray(clusters) ? clusters : [],
+      campaigns: Array.isArray(campaigns) ? campaigns : [],
+      audiences: Array.isArray(audiences) ? audiences : [],
+      savedToSiteAt,
+    };
+
+    const jsonStr = JSON.stringify(bundle);
+    const compressed = await gzipAsync(Buffer.from(jsonStr, 'utf-8'));
+
+    ensureDatasetsDir();
+    const tmpFile = `${filePath}.tmp_${Date.now()}`;
+    await fs.writeFile(tmpFile, compressed);
+    await fs.rename(tmpFile, filePath);
+
+    const champion = Array.isArray(models) ? models.find((m: { isChampion?: boolean; name?: string }) => m.isChampion) || models[0] : null;
+    const summary: SiteDatasetSummary = {
+      id: sanitizedId,
+      name: String(safeMeta.name).slice(0, 200),
+      version: String(safeMeta.version || 'v1.0').slice(0, 40),
+      uploadedAt: String(safeMeta.uploadedAt || savedToSiteAt),
+      savedToSiteAt,
+      rowCount: cleanedRows.length,
+      fileType: String(safeMeta.fileType || 'FILE_UPLOAD').slice(0, 40),
+      isDemo: Boolean(safeMeta.isDemo),
+      description: safeMeta.description ? String(safeMeta.description).slice(0, 500) : undefined,
+      hasTrainedModels: Array.isArray(models) && models.length > 0,
+      championModelName: champion?.name ? String(champion.name) : undefined,
+      sizeBytes: compressed.length,
+    };
+
+    const index = await readDatasetIndex();
+    const existingIdx = index.datasets.findIndex((d) => d.id === sanitizedId);
+    if (existingIdx >= 0) {
+      index.datasets[existingIdx] = summary;
+    } else {
+      index.datasets.unshift(summary);
+    }
+    if (setAsActive) {
+      index.activeDatasetId = sanitizedId;
+    }
+    await writeDatasetIndex(index);
+
+    return res.json({
+      ok: true,
+      summary,
+      activeDatasetId: index.activeDatasetId,
+      datasets: index.datasets,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    console.error('Error saving dataset to site:', errorMsg);
+    return res.status(500).json({ error: errorMsg });
+  }
+});
+
+app.post('/api/datasets/:id/activate', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const filePath = resolveDatasetFilePath(id);
+    if (!filePath) {
+      return res.status(400).json({ error: 'Invalid dataset ID' });
+    }
+    if (!existsSync(filePath)) {
+      return res.status(404).json({ error: 'Dataset not found on site' });
+    }
+
+    const index = await readDatasetIndex();
+    index.activeDatasetId = id;
+    await writeDatasetIndex(index);
+
+    const compressed = await fs.readFile(filePath);
+    const jsonBuf = await gunzipAsync(compressed);
+    const bundle = JSON.parse(jsonBuf.toString('utf-8'));
+
+    return res.json({ ok: true, activeDatasetId: id, bundle, datasets: index.datasets });
+  } catch (err: unknown) {
+    console.error('Error activating site dataset:', err);
+    return res.status(500).json({ error: 'Failed to activate site dataset' });
+  }
+});
+
+app.delete('/api/datasets/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const filePath = resolveDatasetFilePath(id);
+    if (!filePath) {
+      return res.status(400).json({ error: 'Invalid dataset ID' });
+    }
+
+    if (existsSync(filePath)) {
+      await fs.unlink(filePath);
+    }
+
+    const index = await readDatasetIndex();
+    index.datasets = index.datasets.filter((d) => d.id !== id);
+    if (index.activeDatasetId === id) {
+      index.activeDatasetId = index.datasets[0]?.id ?? null;
+    }
+    await writeDatasetIndex(index);
+
+    return res.json({ ok: true, activeDatasetId: index.activeDatasetId, datasets: index.datasets });
+  } catch (err: unknown) {
+    console.error('Error deleting site dataset:', err);
+    return res.status(500).json({ error: 'Failed to delete site dataset' });
   }
 });
 

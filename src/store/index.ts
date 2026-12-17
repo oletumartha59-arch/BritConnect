@@ -11,9 +11,19 @@ import {
   RiskTier,
 } from '../types';
 import { db, DatasetMeta, addAuditLog } from '../lib/storage/db';
+import {
+  SiteDatasetSummary,
+  SiteDatasetBundle,
+  listSiteDatasets,
+  fetchActiveSiteDataset,
+  saveDatasetToSite,
+  activateSiteDataset,
+  deactivateActiveSiteDataset,
+  deleteSiteDataset,
+} from '../lib/storage/siteSync';
 import { generateDemoCustomers } from '../lib/demo/generator';
 import { cleanCustomerDataset } from '../lib/cleaning';
-import { matchColumnsToSchema, SCHEMA_DEFINITIONS } from '../lib/parsing';
+import { SCHEMA_DEFINITIONS } from '../lib/parsing';
 import { trainAndEvaluateModels } from '../lib/ml';
 import { runKMeansClustering } from '../lib/segments';
 import { createCampaignFromAudience, simulateCampaignOutcomes } from '../lib/campaigns';
@@ -60,6 +70,10 @@ interface AppStoreState {
   campaigns: RetentionCampaign[];
   audiences: CustomerAudience[];
   clusters: BehavioralCluster[];
+  siteDatasets: SiteDatasetSummary[];
+  isSavingToSite: boolean;
+  lastSiteSyncAt: string | null;
+  siteSyncError: string | null;
   globalFilters: GlobalFilterState;
   settings: AppSettings;
   isDemoMode: boolean;
@@ -78,9 +92,14 @@ interface AppStoreState {
     name: string,
     rawRows: Record<string, unknown>[],
     columnMapping: Record<string, string>,
-    mode?: 'replace' | 'upsert'
+    mode?: 'replace' | 'upsert',
+    saveToSite?: boolean
   ) => Promise<void>;
   trainModels: () => Promise<void>;
+  refreshSiteDatasets: () => Promise<void>;
+  saveCurrentDatasetToSite: () => Promise<boolean>;
+  loadSiteDataset: (datasetId: string) => Promise<void>;
+  deleteSiteDatasetById: (datasetId: string) => Promise<void>;
   setGlobalFilters: (filters: Partial<GlobalFilterState>) => void;
   resetGlobalFilters: () => void;
   toggleDarkMode: () => void;
@@ -93,6 +112,40 @@ interface AppStoreState {
   clearAllData: () => Promise<void>;
 }
 
+async function cacheBundleToIndexedDB(bundle: SiteDatasetBundle): Promise<void> {
+  await db.datasets.put(bundle.meta);
+  await db.cleanedRows.clear();
+  if (bundle.cleanedRows.length > 0) {
+    await db.cleanedRows.bulkPut(bundle.cleanedRows);
+  }
+  await db.cleaningReports.clear();
+  if (bundle.cleaningReport) {
+    await db.cleaningReports.put({
+      ...bundle.cleaningReport,
+      datasetId: bundle.meta.id,
+      id: `rep_${Date.now()}`,
+    });
+  }
+  await db.models.clear();
+  if (bundle.models && bundle.models.length > 0) {
+    await db.models.bulkPut(bundle.models);
+  }
+  await db.clusters.clear();
+  if (bundle.clusters && bundle.clusters.length > 0) {
+    for (const cl of bundle.clusters) {
+      await db.clusters.put({ id: cl.id, data: cl });
+    }
+  }
+  await db.campaigns.clear();
+  if (bundle.campaigns && bundle.campaigns.length > 0) {
+    await db.campaigns.bulkPut(bundle.campaigns);
+  }
+  await db.audiences.clear();
+  if (bundle.audiences && bundle.audiences.length > 0) {
+    await db.audiences.bulkPut(bundle.audiences);
+  }
+}
+
 export const useAppStore = create<AppStoreState>((set, get) => ({
   currentDataset: null,
   rawRows: [],
@@ -103,6 +156,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   campaigns: [],
   audiences: [],
   clusters: [],
+  siteDatasets: [],
+  isSavingToSite: false,
+  lastSiteSyncAt: null,
+  siteSyncError: null,
   globalFilters: INITIAL_FILTERS,
   settings: DEFAULT_SETTINGS,
   isDemoMode: false,
@@ -123,38 +180,93 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       if (isDark) document.documentElement.classList.add('dark');
 
-      // Restore datasets from IndexedDB
+      // 1. Restore settings & local IndexedDB cache
+      const savedSettings = await db.settings.get('appSettings');
+      const mergedSettings = savedSettings?.value
+        ? { ...DEFAULT_SETTINGS, ...(savedSettings.value as Partial<AppSettings>) }
+        : DEFAULT_SETTINGS;
+
       const datasets = await db.datasets.toArray();
-      const currentMeta = datasets[datasets.length - 1] || null;
+      const localMeta = datasets[datasets.length - 1] || null;
+      const localCleaned = localMeta ? await db.cleanedRows.toArray() : [];
+      const localModels = localMeta ? await db.models.toArray() : [];
+      const localReports = localMeta ? await db.cleaningReports.toArray() : [];
+      const localCampaigns = localMeta ? await db.campaigns.toArray() : [];
+      const localAudiences = localMeta ? await db.audiences.toArray() : [];
+      const localClusterRecords = localMeta ? await db.clusters.toArray() : [];
+      const localClusters = localClusterRecords.map((c) => c.data);
 
-      if (currentMeta) {
-        const cleaned = await db.cleanedRows.toArray();
-        const models = await db.models.toArray();
-        const champion = models.find((m) => m.isChampion) || models[0] || null;
-        const reports = await db.cleaningReports.toArray();
-        const campaigns = await db.campaigns.toArray();
-        const audiences = await db.audiences.toArray();
-        const clusterRecords = await db.clusters.toArray();
-        const clusters = clusterRecords.map((c) => c.data);
+      // 2. Check Site Server for saved datasets
+      let siteList: SiteDatasetSummary[] = [];
+      let activeBundle: SiteDatasetBundle | null = null;
+      try {
+        const [indexRes, activeRes] = await Promise.all([listSiteDatasets(), fetchActiveSiteDataset()]);
+        siteList = indexRes.datasets || [];
+        activeBundle = activeRes.bundle || null;
+      } catch (syncErr) {
+        console.warn('Site dataset sync check skipped (offline or unavailable):', syncErr);
+      }
 
+      // If the site has an active dataset and either local has none OR site dataset is different/newer
+      if (
+        activeBundle &&
+        (!localMeta ||
+          localCleaned.length === 0 ||
+          (activeBundle.meta.id !== localMeta.id &&
+            new Date(activeBundle.savedToSiteAt || activeBundle.meta.uploadedAt).getTime() >=
+              new Date(localMeta.uploadedAt).getTime()))
+      ) {
+        await cacheBundleToIndexedDB(activeBundle);
+        const champion =
+          activeBundle.models?.find((m) => m.isChampion) || activeBundle.models?.[0] || null;
         set({
-          currentDataset: currentMeta,
-          cleanedRows: cleaned,
-          cleaningReport: reports[reports.length - 1] || null,
-          models,
+          currentDataset: activeBundle.meta,
+          cleanedRows: activeBundle.cleanedRows,
+          cleaningReport: activeBundle.cleaningReport,
+          models: activeBundle.models || [],
           championModel: champion,
-          campaigns,
-          audiences,
-          clusters,
-          isDemoMode: currentMeta.isDemo,
+          campaigns: activeBundle.campaigns || [],
+          audiences: activeBundle.audiences || [],
+          clusters: activeBundle.clusters || [],
+          siteDatasets: siteList,
+          lastSiteSyncAt: activeBundle.savedToSiteAt || activeBundle.meta.uploadedAt,
+          settings: mergedSettings,
+          isDemoMode: activeBundle.meta.isDemo,
           isLoading: false,
         });
         return;
       }
 
-      set({ isLoading: false });
+      if (localMeta && localCleaned.length > 0) {
+        const champion = localModels.find((m) => m.isChampion) || localModels[0] || null;
+        const alreadyOnSite = siteList.find((d) => d.id === localMeta.id);
+
+        set({
+          currentDataset: localMeta,
+          cleanedRows: localCleaned,
+          cleaningReport: localReports[localReports.length - 1] || null,
+          models: localModels,
+          championModel: champion,
+          campaigns: localCampaigns,
+          audiences: localAudiences,
+          clusters: localClusters,
+          siteDatasets: siteList,
+          lastSiteSyncAt: alreadyOnSite?.savedToSiteAt || null,
+          settings: mergedSettings,
+          isDemoMode: localMeta.isDemo,
+          isLoading: false,
+        });
+
+        // If user has a real uploaded dataset locally that isn't saved on the site yet, sync it automatically
+        if (!localMeta.isDemo && !alreadyOnSite && siteList.length === 0) {
+          void get().saveCurrentDatasetToSite();
+        }
+        return;
+      }
+
+      set({ siteDatasets: siteList, settings: mergedSettings, isLoading: false });
     } catch (err) {
-      console.warn('Error during store initialization from IndexedDB:', err);
+      console.warn('Error during store initialization:', err);
       set({ isLoading: false });
     }
   },
@@ -257,8 +369,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  ingestData: async (name, rawRows, columnMapping, mode = 'replace') => {
-    set({ isLoading: true });
+  ingestData: async (name, rawRows, columnMapping, mode = 'replace', saveToSite = true) => {
+    set({ isLoading: true, siteSyncError: null });
     try {
       let combinedRaw = [...rawRows];
 
@@ -301,6 +413,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         });
 
         await addAuditLog('Data Upsert', `Upserted ${rawRows.length} rows into dataset ${name}. Total active base: ${mergedCleaned.length}`);
+        if (saveToSite) {
+          await get().saveCurrentDatasetToSite();
+        }
         return;
       }
 
@@ -325,6 +440,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await db.cleanedRows.bulkPut(cleanedRows);
       await db.cleaningReports.clear();
       await db.cleaningReports.put({ ...report, datasetId: datasetMeta.id, id: `rep_${Date.now()}` });
+      await db.models.clear();
+      await db.clusters.clear();
 
       await addAuditLog('Data Ingestion', `Ingested new dataset "${name}" with ${cleanedRows.length} cleaned rows.`);
 
@@ -333,9 +450,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         rawRows: combinedRaw,
         cleanedRows,
         cleaningReport: report,
+        models: [],
+        championModel: null,
+        clusters: [],
         isDemoMode: false,
         isLoading: false,
       });
+
+      if (saveToSite) {
+        await get().saveCurrentDatasetToSite();
+      }
 
       // If auto-retrain enabled or user chooses to train
       if (get().settings.autoRetrainOnUpload && cleanedRows.length >= 300) {
@@ -384,9 +508,103 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         trainingProgress: 100,
         trainingStatus: 'Training complete.',
       });
+
+      const { currentDataset, siteDatasets } = get();
+      if (currentDataset && (!currentDataset.isDemo || siteDatasets.some((d) => d.id === currentDataset.id))) {
+        await get().saveCurrentDatasetToSite();
+      }
     } catch (err) {
       console.error('Training failed:', err);
       set({ isTraining: false, trainingStatus: 'Training encountered an error.' });
+    }
+  },
+
+  refreshSiteDatasets: async () => {
+    try {
+      const res = await listSiteDatasets();
+      set({ siteDatasets: res.datasets || [], siteSyncError: null });
+    } catch (err) {
+      set({ siteSyncError: err instanceof Error ? err.message : 'Failed to refresh site datasets' });
+    }
+  },
+
+  saveCurrentDatasetToSite: async () => {
+    const { currentDataset, cleanedRows, cleaningReport, models, clusters, campaigns, audiences } = get();
+    if (!currentDataset || cleanedRows.length === 0) return false;
+
+    set({ isSavingToSite: true, siteSyncError: null });
+    try {
+      const res = await saveDatasetToSite({
+        meta: currentDataset,
+        cleanedRows,
+        cleaningReport,
+        models,
+        clusters,
+        campaigns,
+        audiences,
+        setAsActive: true,
+      });
+
+      await addAuditLog(
+        'Save Dataset to Site',
+        `Saved "${currentDataset.name}" (${cleanedRows.length} rows) persistently to the site.`
+      );
+
+      set({
+        siteDatasets: res.datasets || [],
+        lastSiteSyncAt: res.summary?.savedToSiteAt || new Date().toISOString(),
+        isSavingToSite: false,
+        siteSyncError: null,
+      });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save dataset to site';
+      console.error('Error saving dataset to site:', err);
+      set({ isSavingToSite: false, siteSyncError: msg });
+      return false;
+    }
+  },
+
+  loadSiteDataset: async (datasetId) => {
+    set({ isLoading: true, siteSyncError: null });
+    try {
+      const res = await activateSiteDataset(datasetId);
+      const bundle = res.bundle;
+      await cacheBundleToIndexedDB(bundle);
+
+      const champion = bundle.models?.find((m) => m.isChampion) || bundle.models?.[0] || null;
+      await addAuditLog('Load Site Dataset', `Activated saved site dataset "${bundle.meta.name}" (${bundle.cleanedRows.length} rows).`);
+
+      set({
+        currentDataset: bundle.meta,
+        rawRows: [],
+        cleanedRows: bundle.cleanedRows,
+        cleaningReport: bundle.cleaningReport,
+        models: bundle.models || [],
+        championModel: champion,
+        campaigns: bundle.campaigns || [],
+        audiences: bundle.audiences || [],
+        clusters: bundle.clusters || [],
+        siteDatasets: res.datasets || [],
+        lastSiteSyncAt: bundle.savedToSiteAt || bundle.meta.uploadedAt,
+        globalFilters: INITIAL_FILTERS,
+        isDemoMode: bundle.meta.isDemo,
+        isLoading: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load dataset from site';
+      console.error('Failed to load site dataset:', err);
+      set({ isLoading: false, siteSyncError: msg });
+    }
+  },
+
+  deleteSiteDatasetById: async (datasetId) => {
+    try {
+      const res = await deleteSiteDataset(datasetId);
+      await addAuditLog('Delete Site Dataset', `Removed saved dataset ${datasetId} from site repository.`);
+      set({ siteDatasets: res.datasets || [], siteSyncError: null });
+    } catch (err) {
+      set({ siteSyncError: err instanceof Error ? err.message : 'Failed to delete site dataset' });
     }
   },
 
@@ -417,6 +635,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await db.campaigns.put(campaign);
     await addAuditLog('Create Campaign', `Created campaign "${campaign.name}" for audience "${campaign.audienceName}"`);
     set((state) => ({ campaigns: [campaign, ...state.campaigns] }));
+
+    const { currentDataset, siteDatasets } = get();
+    if (currentDataset && siteDatasets.some((d) => d.id === currentDataset.id)) {
+      void get().saveCurrentDatasetToSite();
+    }
   },
 
   completeCampaignSimulation: async (campaignId) => {
@@ -427,6 +650,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((state) => ({
       campaigns: state.campaigns.map((c) => (c.id === campaignId ? completed : c)),
     }));
+
+    const { currentDataset, siteDatasets } = get();
+    if (currentDataset && siteDatasets.some((d) => d.id === currentDataset.id)) {
+      void get().saveCurrentDatasetToSite();
+    }
   },
 
   saveAudience: async (name, customerIds, filters) => {
@@ -441,6 +669,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await db.audiences.put(aud);
     await addAuditLog('Save Audience', `Saved audience "${name}" with ${customerIds.length} members.`);
     set((state) => ({ audiences: [aud, ...state.audiences] }));
+
+    const { currentDataset, siteDatasets } = get();
+    if (currentDataset && siteDatasets.some((d) => d.id === currentDataset.id)) {
+      void get().saveCurrentDatasetToSite();
+    }
   },
 
   updateSettings: async (newSettings) => {
@@ -460,6 +693,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await db.clusters.clear();
     await db.recommendations.clear();
     await db.chatHistory.clear();
+    try {
+      await deactivateActiveSiteDataset();
+    } catch {
+      // ignore if offline
+    }
     await addAuditLog('Clear Data', 'User confirmed deletion of all stored workspace records.');
 
     set({
@@ -474,6 +712,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       clusters: [],
       globalFilters: INITIAL_FILTERS,
       isDemoMode: false,
+      lastSiteSyncAt: null,
     });
   },
 }));
+
