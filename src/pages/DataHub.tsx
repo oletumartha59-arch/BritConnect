@@ -127,8 +127,26 @@ export const DataHub: React.FC = () => {
     }
   };
 
+  const handleTriggerUpdateDataset = () => {
+    setActiveSubTab('upload');
+    fileInputRef.current?.click();
+  };
+
   return (
     <div className="space-y-6 pb-12">
+      {/* Persistent hidden file input reachable from any sub-tab */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,.tsv,.xlsx,.xls,.xlsm,.ods,.json,.ndjson,.jsonl"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void handleFileProcess(file);
+        }}
+      />
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -140,9 +158,17 @@ export const DataHub: React.FC = () => {
           </p>
         </div>
 
-        {/* Action downloads & Save to Site */}
+        {/* Action buttons: Update Dataset, Save to Site, Exports */}
         {cleanedRows.length > 0 && (
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleTriggerUpdateDataset}
+              disabled={isLoading}
+              className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-700 disabled:opacity-60 transition-colors shadow-sm"
+            >
+              <UploadCloud className="h-3.5 w-3.5 text-gold-500" />
+              <span>Update Dataset</span>
+            </button>
             <button
               onClick={handleSaveToSiteClick}
               disabled={isSavingToSite}
@@ -153,7 +179,7 @@ export const DataHub: React.FC = () => {
                 {isSavingToSite
                   ? 'Saving to Site...'
                   : isCurrentSavedOnSite
-                  ? 'Update Saved Site Copy'
+                  ? 'Sync Changes to Site'
                   : 'Save Dataset to Site'}
               </span>
             </button>
@@ -166,10 +192,10 @@ export const DataHub: React.FC = () => {
             </button>
             <button
               onClick={() => exportExcelWorkbook({ customers: cleanedRows, championModel, report: cleaningReport })}
-              className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-navy-700"
+              className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-navy-200/20"
             >
-              <FileSpreadsheet className="h-3.5 w-3.5 text-gold-500" />
-              <span>Full Excel Workbook</span>
+              <FileSpreadsheet className="h-3.5 w-3.5 text-gold-600 dark:text-gold-500" />
+              <span>Excel Workbook</span>
             </button>
           </div>
         )}
@@ -254,19 +280,21 @@ export const DataHub: React.FC = () => {
               dragOver ? 'border-gold-500 bg-gold-500/10' : 'border-border bg-surface'
             }`}
           >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,.tsv,.xlsx,.xls,.xlsm,.ods,.json,.ndjson,.jsonl"
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files && e.target.files[0]) handleFileProcess(e.target.files[0]);
-              }}
-            />
-
             <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-navy-900/10 dark:bg-navy-800/40 text-navy-500 mb-3 border border-navy-500/20">
               <UploadCloud className="h-6 w-6" />
             </div>
+
+            {parseProgress !== null && (
+              <div className="w-full max-w-xs mb-3">
+                <div className="flex justify-between text-[11px] text-text-2 mb-1">
+                  <span>Parsing file...</span>
+                  <span className="font-mono">{parseProgress}%</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-navy-200/40 overflow-hidden">
+                  <div className="h-full bg-gold-500 transition-all" style={{ width: `${parseProgress}%` }} />
+                </div>
+              </div>
+            )}
 
             <h3 className="font-serif-heading text-base font-bold text-text-1 mb-1">
               Drag & Drop your customer dataset here
@@ -591,7 +619,14 @@ export const DataHub: React.FC = () => {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleTriggerUpdateDataset}
+                  className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-700"
+                >
+                  <UploadCloud className="h-3.5 w-3.5 text-gold-500" />
+                  <span>Update Dataset</span>
+                </button>
                 <button
                   onClick={() => void refreshSiteDatasets()}
                   className="flex items-center gap-1.5 rounded-lg border border-border bg-ivory-50 dark:bg-navy-900/60 px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-navy-200/20"
@@ -603,9 +638,9 @@ export const DataHub: React.FC = () => {
                   <button
                     onClick={handleSaveToSiteClick}
                     disabled={isSavingToSite}
-                    className="flex items-center gap-1.5 rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-700 disabled:opacity-60"
+                    className="flex items-center gap-1.5 rounded-lg border border-gold-500/70 bg-gold-500/15 px-3 py-1.5 text-xs font-semibold text-gold-700 dark:text-gold-500 hover:bg-gold-500/25 disabled:opacity-60"
                   >
-                    <Save className="h-3.5 w-3.5 text-gold-500" />
+                    <Save className="h-3.5 w-3.5" />
                     <span>{isSavingToSite ? 'Saving...' : 'Save Current Dataset to Site'}</span>
                   </button>
                 )}

@@ -1,4 +1,5 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import path from 'path';
 import fs from 'fs/promises';
@@ -64,12 +65,85 @@ async function readDatasetIndex(): Promise<SiteDatasetIndex> {
   try {
     const raw = await fs.readFile(INDEX_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as SiteDatasetIndex;
-    return {
+    const result: SiteDatasetIndex = {
       activeDatasetId: parsed.activeDatasetId ?? null,
       datasets: Array.isArray(parsed.datasets) ? parsed.datasets : [],
     };
+    if (result.datasets.length > 0) return result;
   } catch {
-    return { activeDatasetId: null, datasets: [] };
+    // Fall through to check permanent bundled default dataset
+  }
+  return await seedFromPermanentSiteDataset();
+}
+
+async function seedFromPermanentSiteDataset(): Promise<SiteDatasetIndex> {
+  const candidates = [
+    path.resolve(__dirname, 'public', 'site-data', 'default-dataset.json'),
+    path.resolve(__dirname, 'dist', 'site-data', 'default-dataset.json'),
+  ];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const rawJson = await fs.readFile(candidate, 'utf-8');
+      const bundle = JSON.parse(rawJson);
+      if (!bundle?.meta?.id || !Array.isArray(bundle.cleanedRows)) continue;
+
+      const sanitizedId = String(bundle.meta.id).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+      const filePath = resolveDatasetFilePath(sanitizedId);
+      if (!filePath) continue;
+
+      const compressed = await gzipAsync(Buffer.from(rawJson, 'utf-8'));
+      ensureDatasetsDir();
+      await fs.writeFile(filePath, compressed);
+
+      const models = Array.isArray(bundle.models) ? bundle.models : [];
+      const champion = models.find((m: { isChampion?: boolean; name?: string }) => m.isChampion) || models[0] || null;
+      const savedToSiteAt = bundle.savedToSiteAt || bundle.meta.uploadedAt || new Date().toISOString();
+
+      const summary: SiteDatasetSummary = {
+        id: sanitizedId,
+        name: String(bundle.meta.name).slice(0, 200),
+        version: String(bundle.meta.version || 'v1.0').slice(0, 40),
+        uploadedAt: String(bundle.meta.uploadedAt || savedToSiteAt),
+        savedToSiteAt,
+        rowCount: bundle.cleanedRows.length,
+        fileType: String(bundle.meta.fileType || 'FILE_UPLOAD').slice(0, 40),
+        isDemo: Boolean(bundle.meta.isDemo),
+        description: bundle.meta.description ? String(bundle.meta.description).slice(0, 500) : undefined,
+        hasTrainedModels: models.length > 0,
+        championModelName: champion?.name ? String(champion.name) : undefined,
+        sizeBytes: compressed.length,
+      };
+
+      const index: SiteDatasetIndex = {
+        activeDatasetId: sanitizedId,
+        datasets: [summary],
+      };
+      await writeDatasetIndex(index);
+      return index;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return { activeDatasetId: null, datasets: [] };
+}
+
+async function writePermanentSiteSnapshot(jsonStr: string): Promise<void> {
+  const targets = [path.resolve(__dirname, 'public', 'site-data')];
+  const distDir = path.resolve(__dirname, 'dist');
+  if (existsSync(distDir)) {
+    targets.push(path.join(distDir, 'site-data'));
+  }
+  for (const dir of targets) {
+    try {
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const targetFile = path.join(dir, 'default-dataset.json');
+      const tmpFile = `${targetFile}.tmp_${Date.now()}`;
+      await fs.writeFile(tmpFile, jsonStr, 'utf-8');
+      await fs.rename(tmpFile, targetFile);
+    } catch (err) {
+      console.warn('Could not update static site-data snapshot:', err);
+    }
   }
 }
 
@@ -494,6 +568,10 @@ app.post('/api/datasets', async (req: Request, res: Response) => {
       index.activeDatasetId = sanitizedId;
     }
     await writeDatasetIndex(index);
+
+    if (setAsActive && !safeMeta.isDemo) {
+      await writePermanentSiteSnapshot(jsonStr);
+    }
 
     return res.json({
       ok: true,
